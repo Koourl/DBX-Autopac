@@ -1,0 +1,139 @@
+name: Update Package
+# 检测上游稳定版本，回写 GitHub 上的 PKGBUILD，并发布到固定的 pacman Release。
+
+on:
+  schedule:
+    # 每 6 小时检查一次上游稳定版本
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_recheck:
+        description: '强制重新下载安装包并校验 sha256'
+        required: false
+        type: boolean
+        default: false
+      force_publish:
+        description: '即使版本未变，也重新构建并覆盖 pacman 仓库 Release'
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+    paths:
+      - .github/scripts/**
+      - .github/workflows/update-package.yml
+
+permissions:
+  # contents: write 用于回写 PKGBUILD，并用 --clobber 创建/覆盖 Release「repo」上的附件
+  contents: write
+
+concurrency:
+  group: dbx-autopac-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch latest upstream release
+        id: latest
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/fetch-latest-release.sh
+
+      - name: Check if package metadata needs download
+        id: check
+        env:
+          UPSTREAM_VERSION: ${{ steps.latest.outputs.version }}
+          FORCE_RECHECK: ${{ inputs.force_recheck == true && 'true' || 'false' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CURRENT_VERSION=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          CURRENT_SHA256=$(sed -n "s/^sha256sums_x86_64=('\(.*\)')$/\1/p" PKGBUILD)
+
+          if [[ ! "$CURRENT_VERSION" =~ ^[0-9]+(\.[0-9]+)+$ || \
+                ! "$CURRENT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "错误: 当前 PKGBUILD 版本信息无效: ${CURRENT_VERSION} (${CURRENT_SHA256})" >&2
+            exit 1
+          fi
+
+          HIGHEST_VERSION=$(printf '%s\n%s\n' "$CURRENT_VERSION" "$UPSTREAM_VERSION" | sort -V | tail -n 1)
+          if [[ "$CURRENT_VERSION" != "$UPSTREAM_VERSION" && "$HIGHEST_VERSION" != "$UPSTREAM_VERSION" ]]; then
+            echo "错误: 上游返回版本 $UPSTREAM_VERSION 低于当前版本 $CURRENT_VERSION，拒绝降级" >&2
+            exit 1
+          fi
+
+          echo "当前版本: ${CURRENT_VERSION} (${CURRENT_SHA256})"
+          echo "最新稳定版本: ${UPSTREAM_VERSION}"
+
+          if [[ "$UPSTREAM_VERSION" != "$CURRENT_VERSION" || \
+                "$FORCE_RECHECK" == "true" ]]; then
+            echo "need_download=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "版本已是最新，跳过下载"
+            echo "need_download=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download package and update metadata
+        if: steps.check.outputs.need_download == 'true'
+        env:
+          VERSION: ${{ steps.latest.outputs.version }}
+          URL: ${{ steps.latest.outputs.url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK_DIR="$RUNNER_TEMP/dbx-downloads"
+          mkdir -p "$WORK_DIR"
+          DEB="$WORK_DIR/DBX_${VERSION}_amd64.deb"
+
+          bash .github/scripts/download-and-validate.sh "$URL" "$DEB" "x86_64"
+          SHA256=$(sha256sum "$DEB" | awk '{print $1}')
+
+          # 保留安装包，供下一步在 Arch 容器里构建 pacman 包时复用。
+          bash .github/scripts/update-package-metadata.sh "$VERSION" "$SHA256"
+
+      - name: Publish pacman repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_PUBLISH: ${{ inputs.force_publish == true && 'true' || 'false' }}
+          PREFETCHED_SOURCES: ${{ runner.temp }}/dbx-downloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/publish-pacman-repo.sh
+
+      - name: Commit to GitHub
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          FINAL_VERSION=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          FINAL_PKGREL=$(sed -n 's/^pkgrel=//p' PKGBUILD)
+
+          git config user.name "GitHub Actions Bot"
+          git config user.email "actions@github.com"
+          git add PKGBUILD .SRCINFO
+
+          if git diff --staged --quiet; then
+            echo "GitHub 仓库无需提交变更"
+            exit 0
+          fi
+
+          git commit -m "upgpkg: dbx-autopac ${FINAL_VERSION}-${FINAL_PKGREL}"
+          for attempt in 1 2 3; do
+            if git pull --rebase origin main && git push origin main; then
+              exit 0
+            fi
+            echo "GitHub 推送失败 (第 ${attempt}/3 次尝试)" >&2
+            if (( attempt < 3 )); then sleep $((attempt * 10)); continue; fi
+            exit 1
+          done

@@ -1,0 +1,74 @@
+# Manual workflow to increment pkgrel and republish the pacman repository.
+name: Bump Package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  # contents: write 用于回写 PKGBUILD，并用 --clobber 覆盖 Release「repo」上的附件
+  contents: write
+
+concurrency:
+  group: dbx-autopac-update
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Bump pkgrel
+        id: bump
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VERSION=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          CURRENT_PKGREL=$(sed -n 's/^pkgrel=//p' PKGBUILD)
+
+          if [[ ! "$CURRENT_PKGREL" =~ ^[0-9]+$ ]]; then
+            echo "不支持的 pkgrel: $CURRENT_PKGREL" >&2
+            exit 1
+          fi
+
+          NEW_PKGREL=$((CURRENT_PKGREL + 1))
+          sed -i "s/^pkgrel=.*/pkgrel=${NEW_PKGREL}/" PKGBUILD
+          sed -i "s/^[[:space:]]*pkgrel = .*/\tpkgrel = ${NEW_PKGREL}/" .SRCINFO
+          bash -n PKGBUILD
+
+          echo "软件包版本: ${VERSION}-${CURRENT_PKGREL} -> ${VERSION}-${NEW_PKGREL}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "pkgrel=$NEW_PKGREL" >> "$GITHUB_OUTPUT"
+
+      - name: Publish pacman repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/publish-pacman-repo.sh
+
+      - name: Commit to GitHub
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+          PKGREL: ${{ steps.bump.outputs.pkgrel }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "GitHub Actions Bot"
+          git config user.email "actions@github.com"
+          git add PKGBUILD .SRCINFO
+          git diff --staged --quiet || git commit -m "upgpkg: dbx-autopac ${VERSION}-${PKGREL}"
+
+          for attempt in 1 2 3; do
+            if git pull --rebase origin main && git push origin main; then
+              exit 0
+            fi
+            echo "GitHub 推送失败 (第 ${attempt}/3 次尝试)" >&2
+            if (( attempt < 3 )); then sleep $((attempt * 10)); continue; fi
+            exit 1
+          done
