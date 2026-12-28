@@ -19,6 +19,36 @@ if [[ ! "$min_deb_size" =~ ^[0-9]+$ || ! "$retry_delay_base" =~ ^[0-9]+$ ]]; the
   exit 2
 fi
 
+list_deb_contents() {
+  local deb=$1 list=$2 tmpdir data_file
+
+  if command -v dpkg-deb >/dev/null 2>&1; then
+    if ! dpkg-deb --fsys-tarfile "$deb" | tar -tf - > "$list"; then
+      return 1
+    fi
+    return 0
+  fi
+
+  if command -v bsdtar >/dev/null 2>&1; then
+    tmpdir=$(mktemp -d) || return 1
+    if ! bsdtar -xf "$deb" -C "$tmpdir" || \
+       [[ ! -f "$tmpdir/debian-binary" ]]; then
+      rm -rf "$tmpdir"
+      return 1
+    fi
+    data_file=$(find "$tmpdir" -maxdepth 1 -type f -name 'data.tar.*' -print -quit)
+    if [[ -z "$data_file" ]] || ! bsdtar -tf "$data_file" > "$list"; then
+      rm -rf "$tmpdir"
+      return 1
+    fi
+    rm -rf "$tmpdir"
+    return 0
+  fi
+
+  echo "错误: 需要 dpkg-deb 或 bsdtar 才能校验 .deb" >&2
+  return 1
+}
+
 mkdir -p "$(dirname "$output")"
 
 for attempt in 1 2 3; do
@@ -35,35 +65,22 @@ for attempt in 1 2 3; do
     if (( size < min_deb_size )); then
       echo "错误: ${label} 只有 ${size} bytes，小于最低要求 ${min_deb_size} bytes" >&2
     else
-      debdir="${partial}.deb"
-      mkdir -p "$debdir"
-      if ! bsdtar -xf "$partial" -C "$debdir"; then
+      list_file="${partial}.list"
+      if ! list_deb_contents "$partial" "$list_file"; then
         echo "错误: ${label} 不是有效的 .deb 归档" >&2
-      elif [[ ! -f "$debdir/debian-binary" ]]; then
-        echo "错误: ${label} 缺少 debian-binary" >&2
+      elif ! grep -qx 'usr/bin/dbx' "$list_file"; then
+        echo "错误: ${label} 缺少 usr/bin/dbx" >&2
+      elif ! grep -qx 'usr/share/applications/DBX.desktop' "$list_file"; then
+        echo "错误: ${label} 缺少 DBX.desktop" >&2
+      elif ! grep -Eq '^usr/share/icons/hicolor/[^/]+/apps/dbx\.png$' "$list_file"; then
+        echo "错误: ${label} 缺少 dbx 图标" >&2
       else
-        data_file=$(find "$debdir" -maxdepth 1 -type f -name 'data.tar.*' -print -quit)
-        list_file="${partial}.list"
-        if [[ -z "$data_file" ]]; then
-          echo "错误: ${label} 缺少 data.tar.*" >&2
-        elif ! bsdtar -tf "$data_file" > "$list_file"; then
-          echo "错误: ${label} 的 data.tar.* 损坏" >&2
-        elif ! grep -qx 'usr/bin/dbx' "$list_file"; then
-          echo "错误: ${label} 缺少 usr/bin/dbx" >&2
-        elif ! grep -qx 'usr/share/applications/DBX.desktop' "$list_file"; then
-          echo "错误: ${label} 缺少 DBX.desktop" >&2
-        elif ! grep -Eq '^usr/share/icons/hicolor/[^/]+/apps/dbx\.png$' "$list_file"; then
-          echo "错误: ${label} 缺少 dbx 图标" >&2
-        else
-          rm -f "$list_file"
-          rm -rf "$debdir"
-          mv "$partial" "$output"
-          echo "${label} 校验通过"
-          exit 0
-        fi
         rm -f "$list_file"
+        mv "$partial" "$output"
+        echo "${label} 校验通过"
+        exit 0
       fi
-      rm -rf "$debdir"
+      rm -f "$list_file"
     fi
   else
     echo "错误: ${label} 下载失败" >&2
