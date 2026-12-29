@@ -1,7 +1,7 @@
 # Maintainer: Koourl <469661756@qq.com>
 
 pkgname=dbx-autopac
-pkgver=0.6.85
+pkgver=0.6.86
 pkgrel=1
 pkgdesc='Open-source, lightweight, cross-platform database client (prebuilt binary)'
 arch=('x86_64')
@@ -31,7 +31,7 @@ sha256sums=(
     'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4'
     '1a882ffdfc04378d9e76b1d153aa093b5dc0be65055477f0ba10b7df52323fee'
 )
-sha256sums_x86_64=('f615951b8925449a8bde092c7d101156fd084f6d8b1bdeab35a178b8df4ebe6e')
+sha256sums_x86_64=('98b18cee037fccf3d7cc03e08ffb9e37e99fa4e9c5dd524f8750de78121baab3')
 
 package() {
     local _deb="${srcdir}/DBX_${pkgver}_amd64.deb"
